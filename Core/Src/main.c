@@ -59,21 +59,28 @@ static uint8_t          bt_rx_byte;
 static volatile uint8_t bt_rx_flag = 0;
 static volatile uint8_t bt_rx_data = 0;
 
-/* --- baud auto scan --- */
-static const uint32_t baud_tab[5] = {9600, 38400, 115200, 19200, 57600};
-static uint8_t  baud_idx    = 0;
-static uint8_t  baud_locked = 0;
-static uint8_t  baud_good   = 0;
-static uint32_t baud_next   = 0;
-volatile uint32_t g_dbg_baud = 0;      /* baud rate that got locked */
-
 /* --- heartbeat: proves the MCU -> HC-05 -> phone path --- */
 static uint32_t ping_next   = 0;
 volatile uint32_t g_dbg_ping = 0;      /* number of PING sent */
 
+/* --- servo (MG90S 360 deg, TIM2_CH1 on PA0) --- */
+static TIM_HandleTypeDef htim2_servo;
+static uint8_t  servo_mode  = 0;      /* 0 stop, 1 fwd, 2 rev */
+static uint32_t servo_until = 0;      /* deadline in ms */
+static uint16_t servo_dur_s = 3;      /* seconds per move */
+static uint8_t  demo_state  = 0;      /* 0 idle, 1 fwd, 2 pause, 3 rev */
+static uint8_t  t_flag      = 0;      /* parsing "T<number>" */
+static uint16_t t_acc       = 0;
+volatile uint16_t g_dbg_servo_us = 0; /* last pulse width written */
+
 /* --- last card uid (report only when it changes) --- */
 static uint8_t last_uid[4]  = {0, 0, 0, 0};
 static uint8_t have_last_uid = 0;
+
+/* --- helmet / lock state reported to the app --- */
+static uint8_t  helmet_seen  = 0;     /* latch: 1 once a tag has been read */
+static uint8_t  door_locked  = 1;     /* 1 = locked */
+static uint32_t stat_next    = 0;     /* next periodic status report */
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -86,6 +93,13 @@ static void blink_pattern(int n, int on_ms, int off_ms);
 static void uart_send_str(const char *s);
 static void uart_set_baud(uint32_t baud);
 static void uart_send_uid(const uint8_t *uid);
+static void servo_init(void);
+static void servo_set(uint16_t us);
+static void servo_stop(void);
+static void servo_move(uint8_t fwd, uint16_t sec);
+static void servo_task(void);
+static void cmd_dispatch(uint8_t c);
+static void uart_send_stat(void);
 /* USER CODE END PFP */
 
 /* Private user code ---------------------------------------------------------*/
@@ -131,6 +145,226 @@ static void uart_send_uid(const uint8_t *uid)
   s[13] = '\r';
   s[14] = '\n';
   HAL_UART_Transmit(&huart1, (uint8_t *)s, 15, 100);
+}
+
+/* ================= MG90S 360 degree servo =================
+ * A 360 deg servo is driven by PULSE WIDTH (not by angle):
+ *   1500us -> stop
+ *   <1500  -> one direction, smaller = faster
+ *   >1500  -> the other direction, larger = faster
+ * TIM2 is configured by hand here so the code works at any SYSCLK
+ * (the prescaler is computed from the real APB1 clock).
+ */
+#define SERVO_STOP_US    1500U
+#define SERVO_FWD_US     1100U
+#define SERVO_REV_US     1900U
+
+static void servo_init(void)
+{
+  GPIO_InitTypeDef   gpio = {0};
+  TIM_OC_InitTypeDef oc   = {0};
+  uint32_t pclk1, timclk, psc;
+
+  __HAL_RCC_GPIOA_CLK_ENABLE();
+  __HAL_RCC_TIM2_CLK_ENABLE();
+
+  /* PA0 -> TIM2_CH1, alternate function push-pull */
+  gpio.Pin   = GPIO_PIN_0;
+  gpio.Mode  = GPIO_MODE_AF_PP;
+  gpio.Speed = GPIO_SPEED_FREQ_HIGH;
+  HAL_GPIO_Init(GPIOA, &gpio);
+
+  /* TIM2 clock = PCLK1, doubled when the APB1 prescaler is not 1 */
+  pclk1  = HAL_RCC_GetPCLK1Freq();
+  timclk = pclk1;
+  if ((RCC->CFGR & RCC_CFGR_PPRE1) != RCC_CFGR_PPRE1_DIV1)
+  {
+    timclk = pclk1 * 2U;
+  }
+  psc = (timclk / 1000000U) - 1U;      /* 1 tick = 1 us */
+
+  htim2_servo.Instance               = TIM2;
+  htim2_servo.Init.Prescaler         = psc;
+  htim2_servo.Init.CounterMode       = TIM_COUNTERMODE_UP;
+  htim2_servo.Init.Period            = 19999U;      /* 20 ms -> 50 Hz */
+  htim2_servo.Init.ClockDivision     = TIM_CLOCKDIVISION_DIV1;
+  htim2_servo.Init.AutoReloadPreload = TIM_AUTORELOAD_PRELOAD_ENABLE;
+  HAL_TIM_PWM_Init(&htim2_servo);
+
+  oc.OCMode     = TIM_OCMODE_PWM1;
+  oc.Pulse      = SERVO_STOP_US;
+  oc.OCPolarity = TIM_OCPOLARITY_HIGH;
+  oc.OCFastMode = TIM_OCFAST_DISABLE;
+  HAL_TIM_PWM_ConfigChannel(&htim2_servo, &oc, TIM_CHANNEL_1);
+  HAL_TIM_PWM_Start(&htim2_servo, TIM_CHANNEL_1);
+
+  servo_set(SERVO_STOP_US);
+}
+
+static void servo_set(uint16_t us)
+{
+  if (us < 500U)  us = 500U;
+  if (us > 2500U) us = 2500U;
+  g_dbg_servo_us = us;
+  __HAL_TIM_SET_COMPARE(&htim2_servo, TIM_CHANNEL_1, us);
+}
+
+static void servo_stop(void)
+{
+  servo_mode  = 0U;
+  servo_until = 0U;
+  demo_state  = 0U;
+  servo_set(SERVO_STOP_US);
+}
+
+static void servo_move(uint8_t fwd, uint16_t sec)
+{
+  demo_state  = 0U;
+  servo_mode  = (fwd != 0U) ? 1U : 2U;
+  servo_until = HAL_GetTick() + (uint32_t)sec * 1000U;
+  servo_set((fwd != 0U) ? SERVO_FWD_US : SERVO_REV_US);
+  uart_send_str((fwd != 0U) ? "OK FWD\r\n" : "OK REV\r\n");
+}
+
+static void servo_task(void)
+{
+  uint32_t now = HAL_GetTick();
+
+  if ((int32_t)(now - servo_until) < 0)
+  {
+    return;                            /* deadline not reached yet */
+  }
+
+  switch (demo_state)
+  {
+  case 0U:                             /* ordinary timed move finished */
+    if (servo_mode != 0U)
+    {
+      servo_stop();
+      uart_send_str("OK STOP\r\n");
+    }
+    break;
+
+  case 1U:                             /* demo: forward done -> pause */
+    servo_set(SERVO_STOP_US);
+    servo_mode  = 0U;
+    servo_until = now + 500U;
+    demo_state  = 2U;
+    break;
+
+  case 2U:                             /* demo: pause done -> reverse */
+    servo_mode  = 2U;
+    servo_set(SERVO_REV_US);
+    servo_until = now + (uint32_t)servo_dur_s * 1000U;
+    demo_state  = 3U;
+    break;
+
+  case 3U:                             /* demo: reverse done -> stop */
+    servo_stop();
+    uart_send_str("OK DEMO END\r\n");
+    break;
+
+  default:
+    demo_state = 0U;
+    break;
+  }
+}
+
+/* "STAT H=<helmet> L=<locked>\r\n"  -- consumed by the web UI */
+static void uart_send_stat(void)
+{
+  char s[16];
+
+  s[0] = 'S'; s[1] = 'T'; s[2] = 'A'; s[3] = 'T'; s[4] = ' ';
+  s[5] = 'H'; s[6] = '='; s[7] = (char)((helmet_seen != 0U) ? '1' : '0');
+  s[8] = ' '; s[9] = 'L'; s[10] = '='; s[11] = (char)((door_locked != 0U) ? '1' : '0');
+  s[12] = '\r'; s[13] = '\n';
+
+  HAL_UART_Transmit(&huart1, (uint8_t *)s, 14, 100);
+}
+
+/* One received byte -> one command
+ *   F  forward  for servo_dur_s seconds
+ *   R  reverse  for servo_dur_s seconds
+ *   S  stop now
+ *   A  demo: fwd -> pause 0.5s -> rev -> stop
+ *   T5 set duration to 5 seconds (T followed by digits)
+ *   + / -  trim the stop point by +-10 us
+ *   ?  report current mode
+ */
+static void cmd_dispatch(uint8_t c)
+{
+  if ((c >= '0') && (c <= '9'))
+  {
+    if (t_flag != 0U)
+    {
+      t_acc = (uint16_t)(t_acc * 10U + (uint16_t)(c - '0'));
+      if (t_acc > 60U)
+      {
+        t_acc = 60U;
+      }
+    }
+    return;
+  }
+
+  if (t_flag != 0U)                    /* a non-digit ends "T<number>" */
+  {
+    t_flag = 0U;
+    if (t_acc >= 1U)
+    {
+      servo_dur_s = t_acc;
+    }
+    t_acc = 0U;
+  }
+
+  switch (c)
+  {
+  case 'F': case 'f':
+  case 'U': case 'u':                  /* unlock: forward */
+    door_locked = 0U;
+    servo_move(1U, servo_dur_s);
+    uart_send_stat();
+    break;
+
+  case 'R': case 'r':
+  case 'L': case 'l':                  /* lock: reverse */
+    door_locked = 1U;
+    servo_move(0U, servo_dur_s);
+    uart_send_stat();
+    break;
+
+  case 'C': case 'c':                  /* clear the helmet latch */
+    helmet_seen = 0U;
+    uart_send_str("OK CLR\r\n");
+    uart_send_stat();
+    break;
+
+  case 'A': case 'a':
+    servo_mode  = 1U;
+    servo_set(SERVO_FWD_US);
+    servo_until = HAL_GetTick() + (uint32_t)servo_dur_s * 1000U;
+    demo_state  = 1U;
+    uart_send_str("OK DEMO\r\n");
+    break;
+
+  case 'T': case 't':
+    t_flag = 1U;
+    t_acc  = 0U;
+    break;
+
+  case '?':
+    if (servo_mode == 1U)      uart_send_str("MODE FWD\r\n");
+    else if (servo_mode == 2U) uart_send_str("MODE REV\r\n");
+    else                       uart_send_str("MODE STOP\r\n");
+    break;
+
+  case '\r': case '\n':
+    break;
+
+  default:
+    uart_send_str("?\r\n");
+    break;
+  }
 }
 /* USER CODE END 0 */
 
@@ -193,15 +427,18 @@ int main(void)
     }
   }
 
+  /* ---- servo: MG90S 360 on PA0 / TIM2_CH1 ---- */
+  servo_init();
+
   /* ---- bluetooth ----
-   * Start at 9600 (factory default). The main loop will auto-scan other
-   * baud rates if nothing printable arrives, so we do not have to guess.
+   * Start at 9600 (factory default).
    */
   uart_set_baud(9600);
-  baud_next  = HAL_GetTick() + 2000U;
-  ping_next  = HAL_GetTick() + 1000U;
+  ping_next  = HAL_GetTick() + 3000U;
+  stat_next  = HAL_GetTick() + 1000U;
   HAL_UART_Receive_IT(&huart1, &bt_rx_byte, 1);
-  uart_send_str("\r\nBOOT OK - 9600 - PING every 2s\r\n");
+  uart_send_str("\r\nBOOT OK - helmet lock ready\r\n");
+  uart_send_str("U=unlock L=lock C=clear ?=stat\r\n");
 /* USER CODE END 2 */
 
   /* Infinite loop */
@@ -211,15 +448,14 @@ int main(void)
     /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */
-    /* ===== heartbeat: send PING every 2s so the phone can verify TX ===== */
-    if ((int32_t)(HAL_GetTick() - ping_next) >= 0)
+    /* ===== status to the app every 1s (also acts as link heartbeat) ===== */
+    if ((int32_t)(HAL_GetTick() - stat_next) >= 0)
     {
-      ping_next = HAL_GetTick() + 2000U;
-      g_dbg_ping++;
-      uart_send_str("PING\r\n");
+      stat_next = HAL_GetTick() + 1000U;
+      uart_send_stat();
     }
 
-    /* ===== bluetooth echo: send back every byte received ===== */
+    /* ===== bluetooth: one received byte -> one servo command ===== */
     if (bt_rx_flag)
     {
       uint8_t b;
@@ -228,28 +464,12 @@ int main(void)
       bt_rx_flag = 0;
       __enable_irq();
 
-      /* 3 printable chars in a row -> this baud rate is the right one */
-      if ((b >= 0x20U) && (b <= 0x7EU))
-      {
-        if (baud_good < 200U)
-        {
-          baud_good++;
-        }
-        if ((baud_good >= 3U) && (baud_locked == 0U))
-        {
-          baud_locked = 1U;
-          g_dbg_baud  = baud_tab[baud_idx];
-          uart_send_str("\r\nBAUD LOCKED\r\n");
-        }
-      }
-      else
-      {
-        baud_good = 0;
-      }
-
-      HAL_UART_Transmit(&huart1, &b, 1, 20);        /* echo */
+      cmd_dispatch(b);
       HAL_GPIO_TogglePin(LED_GPIO_Port, LED_Pin);   /* activity LED */
     }
+
+    /* ===== servo timing (non blocking) ===== */
+    servo_task();
 
     /* ===== RC522: report card uid over bluetooth when it changes ===== */
     {
@@ -266,6 +486,7 @@ int main(void)
         {
           memcpy(last_uid, uid, 4);
           have_last_uid = 1U;
+          helmet_seen   = 1U;         /* latch: helmet was detected at least once */
           blink_pattern(3, 80, 80);   /* visible feedback: LED blinks 3 times */
           uart_send_uid(uid);         /* also report the uid over bluetooth */
         }

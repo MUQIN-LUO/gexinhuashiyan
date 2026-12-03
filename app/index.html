@@ -1,0 +1,243 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1">
+<title>共享头盔锁 · 控制面板</title>
+<style>
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  body {
+    margin: 0; min-height: 100vh; padding: 18px 14px 28px;
+    font-family: -apple-system, "Microsoft YaHei", "PingFang SC", sans-serif;
+    background: linear-gradient(160deg, #eef2f7 0%, #dfe7f1 100%);
+    display: flex; justify-content: center;
+    color: #1f2937;
+  }
+  .phone { width: 100%; max-width: 400px; }
+
+  /* 顶部标题 */
+  .top { display: flex; align-items: center; gap: 10px; margin-bottom: 16px; }
+  .logo {
+    width: 38px; height: 38px; border-radius: 12px; flex: 0 0 auto;
+    background: linear-gradient(135deg, #16a34a, #059669);
+    display: flex; align-items: center; justify-content: center;
+    color: #fff; font-size: 20px; box-shadow: 0 6px 14px rgba(22,163,74,.35);
+  }
+  .title { font-size: 17px; font-weight: 700; letter-spacing: .5px; }
+  .subtitle { font-size: 11px; color: #6b7280; margin-top: 2px; }
+
+  /* 连接状态条 */
+  .conn {
+    display: flex; align-items: center; gap: 8px;
+    padding: 9px 14px; border-radius: 12px; font-size: 12px;
+    background: #fff; box-shadow: 0 2px 8px rgba(15,23,42,.06); margin-bottom: 14px;
+  }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: #cbd5e1; flex: 0 0 auto; }
+  .dot.on { background: #16a34a; box-shadow: 0 0 0 3px rgba(22,163,74,.18); }
+  .dot.off { background: #ef4444; box-shadow: 0 0 0 3px rgba(239,68,68,.15); }
+  .conn .port { margin-left: auto; color: #94a3b8; font-family: ui-monospace, Consolas, monospace; }
+
+  /* 主状态卡 */
+  .card {
+    background: #fff; border-radius: 20px; padding: 22px;
+    box-shadow: 0 8px 24px rgba(15,23,42,.08); margin-bottom: 14px;
+  }
+  .row { display: flex; align-items: center; gap: 16px; }
+  .row + .row { margin-top: 18px; padding-top: 18px; border-top: 1px dashed #e5e7eb; }
+
+  .ring {
+    width: 64px; height: 64px; border-radius: 50%; flex: 0 0 auto;
+    display: flex; align-items: center; justify-content: center;
+    font-size: 28px; transition: all .25s;
+    background: #f1f5f9; color: #94a3b8;
+  }
+  .ring.in  { background: rgba(22,163,74,.12); color: #16a34a; box-shadow: inset 0 0 0 2px rgba(22,163,74,.35); }
+  .ring.out { background: rgba(239,68,68,.10); color: #ef4444; box-shadow: inset 0 0 0 2px rgba(239,68,68,.30); }
+
+  .label { font-size: 12px; color: #6b7280; margin-bottom: 4px; }
+  .value { font-size: 21px; font-weight: 700; }
+  .value.green { color: #16a34a; }
+  .value.red   { color: #ef4444; }
+  .value.orange{ color: #f59e0b; }
+  .hint { font-size: 11px; color: #9ca3af; margin-top: 4px; }
+
+  /* 按钮 */
+  .btns { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-bottom: 14px; }
+  button {
+    border: 0; border-radius: 16px; padding: 18px 10px; cursor: pointer;
+    font-size: 16px; font-weight: 700; color: #fff; font-family: inherit;
+    transition: transform .08s, filter .2s, box-shadow .2s;
+    display: flex; flex-direction: column; align-items: center; gap: 4px;
+  }
+  button small { font-size: 11px; font-weight: 400; opacity: .85; }
+  button:active:not(:disabled) { transform: scale(.97); }
+  button:disabled { filter: grayscale(.7) brightness(.95); opacity: .65; cursor: not-allowed; }
+  .unlock { background: linear-gradient(135deg, #22c55e, #16a34a); box-shadow: 0 8px 18px rgba(22,163,74,.32); }
+  .lock   { background: linear-gradient(135deg, #fb923c, #f97316); box-shadow: 0 8px 18px rgba(249,115,22,.30); }
+
+  .ghost {
+    width: 100%; background: #fff; color: #475569; font-weight: 500; font-size: 13px;
+    padding: 12px; border-radius: 14px; box-shadow: 0 2px 8px rgba(15,23,42,.06);
+    flex-direction: row; justify-content: center; gap: 6px;
+  }
+
+  .busy {
+    text-align: center; font-size: 12px; color: #f59e0b; height: 16px;
+    margin-bottom: 8px; font-weight: 500;
+  }
+  .foot { text-align: center; font-size: 10px; color: #9ca3af; line-height: 1.7; margin-top: 10px; }
+  .raw {
+    font-family: ui-monospace, Consolas, monospace; font-size: 10px; color: #94a3b8;
+    text-align: center; margin-top: 6px; word-break: break-all;
+  }
+</style>
+</head>
+<body>
+<div class="phone">
+
+  <div class="top">
+    <div class="logo">🛵</div>
+    <div>
+      <div class="title">共享头盔锁</div>
+      <div class="subtitle">Helmet Lock · 蓝牙控制面板</div>
+    </div>
+  </div>
+
+  <div class="conn">
+    <span class="dot" id="dot"></span>
+    <span id="connText">正在连接…</span>
+    <span class="port" id="portText">--</span>
+  </div>
+
+  <div class="card">
+    <div class="row">
+      <div class="ring" id="helmetRing">⛑</div>
+      <div>
+        <div class="label">头盔状态</div>
+        <div class="value" id="helmetText">--</div>
+        <div class="hint" id="helmetHint">等待数据…</div>
+      </div>
+    </div>
+
+    <div class="row">
+      <div class="ring" id="lockRing">🔒</div>
+      <div>
+        <div class="label">锁止状态</div>
+        <div class="value" id="lockText">--</div>
+        <div class="hint" id="lockHint">等待数据…</div>
+      </div>
+    </div>
+  </div>
+
+  <div class="busy" id="busy"></div>
+
+  <div class="btns">
+    <button class="unlock" id="btnUnlock" onclick="cmd('U', '开锁中…')">
+      🔓 开 锁 <small>舵机正转</small>
+    </button>
+    <button class="lock" id="btnLock" onclick="cmd('L', '关锁中…')">
+      🔒 关 锁 <small>舵机反转</small>
+    </button>
+  </div>
+
+  <button class="ghost" onclick="cmd('C', '重新检测…')">↻ 重新检测头盔</button>
+
+  <div class="foot">
+    串口号由后台自动识别 · 数据每秒刷新<br>
+    蓝牙：HC-05 ｜ 读卡：RC522 ｜ 执行：MG90S
+  </div>
+  <div class="raw" id="raw"></div>
+  <div class="raw" id="addr"></div>
+</div>
+
+<script>
+let busyTimer = null;
+
+function setBusy(text, ms) {
+  const el = document.getElementById('busy');
+  const b1 = document.getElementById('btnUnlock');
+  const b2 = document.getElementById('btnLock');
+  el.textContent = text || '';
+  b1.disabled = !!text;
+  b2.disabled = !!text;
+  clearTimeout(busyTimer);
+  if (text && ms) {
+    busyTimer = setTimeout(() => {
+      el.textContent = '';
+      b1.disabled = false;
+      b2.disabled = false;
+    }, ms);
+  }
+}
+
+async function cmd(ch, hint) {
+  setBusy(hint, 4000);
+  try {
+    const r = await fetch('/api/cmd/' + ch, { method: 'POST' });
+    const j = await r.json();
+    if (!j.ok) setBusy('串口未连接，命令没发出去', 1500);
+  } catch (e) {
+    setBusy('后台没响应', 1500);
+  }
+  setTimeout(refresh, 400);
+}
+
+function paint(j) {
+  // 连接状态
+  const dot = document.getElementById('dot');
+  dot.className = 'dot ' + (j.ok ? 'on' : 'off');
+  document.getElementById('connText').textContent = j.ok ? '串口已连接' : '串口未连接';
+  document.getElementById('portText').textContent = j.port || '--';
+
+  // 头盔
+  const hr = document.getElementById('helmetRing');
+  const ht = document.getElementById('helmetText');
+  const hh = document.getElementById('helmetHint');
+  if (j.helmet) {
+    hr.className = 'ring in';  hr.textContent = '⛑';
+    ht.className = 'value green'; ht.textContent = '头盔在库';
+    hh.textContent = 'RC522 已识别到标签';
+  } else {
+    hr.className = 'ring out'; hr.textContent = '⛑';
+    ht.className = 'value red';  ht.textContent = '头盔不在库';
+    hh.textContent = '未识别到任何标签';
+  }
+
+  // 锁
+  const lr = document.getElementById('lockRing');
+  const lt = document.getElementById('lockText');
+  const lh = document.getElementById('lockHint');
+  if (j.locked) {
+    lr.className = 'ring out'; lr.textContent = '🔒';
+    lt.className = 'value orange'; lt.textContent = '已锁定';
+    lh.textContent = '舵机处于关锁位置';
+  } else {
+    lr.className = 'ring in'; lr.textContent = '🔓';
+    lt.className = 'value green'; lt.textContent = '已开锁';
+    lh.textContent = '舵机处于开锁位置';
+  }
+
+  document.getElementById('raw').textContent = j.log ? ('RAW: ' + j.log) : '';
+
+  // 显示后台实时地址，换网络后自动更新
+  const ips = j.ips || [];
+  document.getElementById('addr').textContent = ips.length
+    ? '手机访问: ' + ips.map(ip => 'http://' + ip + ':8765').join(' 或 ')
+    : '';
+}
+
+async function refresh() {
+  try {
+    const r = await fetch('/api/status', { cache: 'no-store' });
+    paint(await r.json());
+  } catch (e) {
+    document.getElementById('connText').textContent = '后台未启动';
+    document.getElementById('dot').className = 'dot off';
+  }
+}
+
+refresh();
+setInterval(refresh, 500);
+</script>
+</body>
+</html>

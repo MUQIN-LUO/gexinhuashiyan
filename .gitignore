@@ -2,4 +2,7 @@
 mx.scratch
 !.settings
 *.bak
+__pycache__/
+*.pyc
+app/_*.log
 
