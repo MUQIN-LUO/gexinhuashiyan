@@ -81,6 +81,18 @@ static uint8_t have_last_uid = 0;
 static uint8_t  helmet_seen  = 0;     /* latch: 1 once a tag has been read */
 static uint8_t  door_locked  = 1;     /* 1 = locked */
 static uint32_t stat_next    = 0;     /* next periodic status report */
+
+/* --- helmet presence sensor: TCRT5000 reflective sensor on PB5 ---
+ * Most modules: object detected -> DO goes LOW (onboard LED lights up).
+ * If yours works the other way round, change TCRT_ACTIVE_LOW to 0.
+ */
+#define TCRT_PORT         GPIOB
+#define TCRT_PIN          GPIO_PIN_5
+#define TCRT_ACTIVE_LOW   1
+
+static uint8_t helmet_present = 0;    /* debounced presence, updated every loop */
+static uint8_t tcrt_cand      = 0;    /* candidate value while debouncing */
+static uint8_t tcrt_cnt       = 0;
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -100,6 +112,8 @@ static void servo_move(uint8_t fwd, uint16_t sec);
 static void servo_task(void);
 static void cmd_dispatch(uint8_t c);
 static void uart_send_stat(void);
+static void tcrt_init(void);
+static void tcrt_task(void);
 /* USER CODE END PFP */
 
 /* Private user code ---------------------------------------------------------*/
@@ -270,17 +284,77 @@ static void servo_task(void)
   }
 }
 
-/* "STAT H=<helmet> L=<locked>\r\n"  -- consumed by the web UI */
+/* "STAT H=<identity> P=<present> L=<locked>\r\n"  -- consumed by the web UI */
 static void uart_send_stat(void)
 {
-  char s[16];
+  char s[24];
 
   s[0] = 'S'; s[1] = 'T'; s[2] = 'A'; s[3] = 'T'; s[4] = ' ';
-  s[5] = 'H'; s[6] = '='; s[7] = (char)((helmet_seen != 0U) ? '1' : '0');
-  s[8] = ' '; s[9] = 'L'; s[10] = '='; s[11] = (char)((door_locked != 0U) ? '1' : '0');
-  s[12] = '\r'; s[13] = '\n';
+  s[5] = 'H'; s[6] = '='; s[7]  = (char)((helmet_seen != 0U) ? '1' : '0');
+  s[8] = ' '; s[9] = 'P'; s[10] = '='; s[11] = (char)((helmet_present != 0U) ? '1' : '0');
+  s[12] = ' '; s[13] = 'L'; s[14] = '='; s[15] = (char)((door_locked != 0U) ? '1' : '0');
+  s[16] = '\r'; s[17] = '\n';
 
-  HAL_UART_Transmit(&huart1, (uint8_t *)s, 14, 100);
+  HAL_UART_Transmit(&huart1, (uint8_t *)s, 18, 100);
+}
+
+/* ---------------- TCRT5000 helmet presence sensor (PB5) ---------------- */
+static void tcrt_init(void)
+{
+  GPIO_InitTypeDef gpio = {0};
+
+  __HAL_RCC_GPIOB_CLK_ENABLE();
+
+  gpio.Pin  = TCRT_PIN;
+  gpio.Mode = GPIO_MODE_INPUT;
+  gpio.Pull = GPIO_PULLUP;          /* module output is open collector */
+  HAL_GPIO_Init(TCRT_PORT, &gpio);
+}
+
+/* raw presence: 1 = helmet reflection detected */
+static uint8_t tcrt_raw(void)
+{
+  uint8_t lvl = (HAL_GPIO_ReadPin(TCRT_PORT, TCRT_PIN) == GPIO_PIN_SET) ? 1U : 0U;
+
+#if TCRT_ACTIVE_LOW
+  return (lvl != 0U) ? 0U : 1U;
+#else
+  return lvl;
+#endif
+}
+
+/* sample every loop (~50ms); 3 consistent samples -> update
+ *
+ * IMPORTANT: the identity latch is ONLY valid while the helmet is physically
+ * present. As soon as the IR sensor reports "nothing there", the RC522
+ * result is invalidated and the helmet must be scanned again when it comes
+ * back. So "in place" == (RC522 ok) AND (IR object). Anything else is out.
+ */
+static void tcrt_task(void)
+{
+  uint8_t v = tcrt_raw();
+
+  if (v == tcrt_cand)
+  {
+    if (tcrt_cnt < 8U)
+    {
+      tcrt_cnt++;
+    }
+    if (tcrt_cnt >= 3U)
+    {
+      helmet_present = tcrt_cand;
+
+      if (helmet_present == 0U)
+      {
+        helmet_seen = 0U;      /* object gone -> identity cleared */
+      }
+    }
+  }
+  else
+  {
+    tcrt_cand = v;
+    tcrt_cnt  = 0U;
+  }
 }
 
 /* One received byte -> one command
@@ -430,6 +504,9 @@ int main(void)
   /* ---- servo: MG90S 360 on PA0 / TIM2_CH1 ---- */
   servo_init();
 
+  /* ---- helmet presence sensor: TCRT5000 on PB5 ---- */
+  tcrt_init();
+
   /* ---- bluetooth ----
    * Start at 9600 (factory default).
    */
@@ -470,6 +547,9 @@ int main(void)
 
     /* ===== servo timing (non blocking) ===== */
     servo_task();
+
+    /* ===== TCRT5000 presence sampling ===== */
+    tcrt_task();
 
     /* ===== RC522: report card uid over bluetooth when it changes ===== */
     {

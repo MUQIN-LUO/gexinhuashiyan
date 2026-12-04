@@ -8,14 +8,16 @@
 """
 import os
 import sys
+import io
 import json
 import time
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlparse, parse_qs
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
-# pyserial 可能装在三个地方：工程内的 _pylibs、上级 _pylibs、或系统 Python
+# 第三方库可能装在工程内的 _pylibs、上级 _pylibs、或系统 Python
 for _cand in (os.path.join(HERE, '_pylibs'),
               os.path.join(HERE, '..', '_pylibs'),
               os.path.join(HERE, '..', '..', '_pylibs')):
@@ -30,13 +32,20 @@ except ImportError:
     print('[ERROR] 缺少 pyserial，请先运行:  pip install pyserial')
     raise
 
+try:
+    import qrcode
+    _HAS_QR = True
+except ImportError:
+    _HAS_QR = False
+
 HTTP_PORT = 8765
 BAUD = 9600
 
 STATE = {
     'ok': False,        # 串口是否已连上
     'port': None,       # 串口号
-    'helmet': 0,        # 头盔是否在库(锁存)
+    'helmet': 0,        # 头盔身份已识别(RC522 锁存)
+    'present': 0,       # 头盔在位(TCRT5000 实时)
     'locked': 1,        # 1=已锁 0=已开
     'uid': '',          # 最近卡号
     'log': '',          # 最近一行原始数据
@@ -155,6 +164,8 @@ def reader_loop():
                 for part in text.split():
                     if part.startswith('H='):
                         STATE['helmet'] = 1 if part[2:] == '1' else 0
+                    elif part.startswith('P='):
+                        STATE['present'] = 1 if part[2:] == '1' else 0
                     elif part.startswith('L='):
                         STATE['locked'] = 1 if part[2:] == '1' else 0
                 STATE['updated'] = time.time()
@@ -206,6 +217,24 @@ class Handler(BaseHTTPRequestHandler):
             out = dict(STATE)
             out['ips'] = local_ips()          # 实时地址，切网络后自动更新
             self._send(200, json.dumps(out, ensure_ascii=False))
+            return
+
+        if path == '/qr.png':
+            if not _HAS_QR:
+                self._send(404, 'no qrcode', 'text/plain; charset=utf-8')
+                return
+            q = parse_qs(urlparse(self.path).query)
+            ip = (q.get('ip') or [None])[0]
+            if not ip:
+                ips = local_ips()
+                ip = ips[0] if ips else '127.0.0.1'
+            try:
+                img = qrcode.make('http://%s:%d' % (ip, HTTP_PORT))
+                buf = io.BytesIO()
+                img.save(buf, format='PNG')
+                self._send(200, buf.getvalue(), 'image/png')
+            except Exception:
+                self._send(500, 'qr error', 'text/plain; charset=utf-8')
             return
         self._send(404, '{}')
 

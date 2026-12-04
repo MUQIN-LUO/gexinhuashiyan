@@ -85,6 +85,30 @@
     text-align: center; font-size: 12px; color: #f59e0b; height: 16px;
     margin-bottom: 8px; font-weight: 500;
   }
+
+  /* 在库总结条 */
+  .summary {
+    text-align: center; font-size: 14px; font-weight: 700;
+    padding: 10px 12px; border-radius: 12px; margin-bottom: 18px;
+    background: #f1f5f9; color: #94a3b8;
+  }
+  .summary.ok  { background: rgba(22,163,74,.12); color: #16a34a; }
+  .summary.bad { background: rgba(239,68,68,.10); color: #ef4444; }
+
+  /* 扫码区 */
+  .qrbox {
+    display: flex; gap: 10px; justify-content: center; flex-wrap: wrap;
+    margin-top: 14px;
+  }
+  .qrbox .item { text-align: center; }
+  .qrbox img {
+    width: 96px; height: 96px; border-radius: 10px; background: #fff;
+    padding: 5px; box-shadow: 0 2px 8px rgba(15,23,42,.08);
+  }
+  .qrbox .cap {
+    font-size: 9px; color: #94a3b8; margin-top: 4px;
+    font-family: ui-monospace, Consolas, monospace;
+  }
   .foot { text-align: center; font-size: 10px; color: #9ca3af; line-height: 1.7; margin-top: 10px; }
   .raw {
     font-family: ui-monospace, Consolas, monospace; font-size: 10px; color: #94a3b8;
@@ -110,12 +134,14 @@
   </div>
 
   <div class="card">
+    <div class="summary" id="summary">等待数据…</div>
+
     <div class="row">
-      <div class="ring" id="helmetRing">⛑</div>
+      <div class="ring" id="presentRing">⛑</div>
       <div>
-        <div class="label">头盔状态</div>
-        <div class="value" id="helmetText">--</div>
-        <div class="hint" id="helmetHint">等待数据…</div>
+        <div class="label">头盔在位</div>
+        <div class="value" id="presentText">--</div>
+        <div class="hint" id="presentHint">等待数据…</div>
       </div>
     </div>
 
@@ -142,9 +168,11 @@
 
   <button class="ghost" onclick="cmd('C', '重新检测…')">↻ 重新检测头盔</button>
 
+  <div class="qrbox" id="qrbox"></div>
+
   <div class="foot">
-    串口号由后台自动识别 · 数据每秒刷新<br>
-    蓝牙：HC-05 ｜ 读卡：RC522 ｜ 执行：MG90S
+    手机扫上面二维码即可打开（热点每次重连 IP 会变，以页面显示为准）<br>
+    蓝牙：HC-05 ｜ 读卡：RC522 ｜ 在位：TCRT5000 ｜ 执行：MG90S
   </div>
   <div class="raw" id="raw"></div>
   <div class="raw" id="addr"></div>
@@ -189,18 +217,26 @@ function paint(j) {
   document.getElementById('connText').textContent = j.ok ? '串口已连接' : '串口未连接';
   document.getElementById('portText').textContent = j.port || '--';
 
-  // 头盔
-  const hr = document.getElementById('helmetRing');
-  const ht = document.getElementById('helmetText');
-  const hh = document.getElementById('helmetHint');
-  if (j.helmet) {
-    hr.className = 'ring in';  hr.textContent = '⛑';
-    ht.className = 'value green'; ht.textContent = '头盔在库';
-    hh.textContent = 'RC522 已识别到标签';
+  // ===== 头盔在位：RC522 识别到身份  AND  TCRT5000 检测到物体 =====
+  const inPlace = !!(j.helmet && j.present);
+  const pr = document.getElementById('presentRing');
+  const pt = document.getElementById('presentText');
+  const ph = document.getElementById('presentHint');
+
+  if (inPlace) {
+    pr.className = 'ring in';  pr.textContent = '⛑';
+    pt.className = 'value green'; pt.textContent = '在位';
+    ph.textContent = 'RC522 已识别身份 + 红外检测到物体';
   } else {
-    hr.className = 'ring out'; hr.textContent = '⛑';
-    ht.className = 'value red';  ht.textContent = '头盔不在库';
-    hh.textContent = '未识别到任何标签';
+    pr.className = 'ring out'; pr.textContent = '⛑';
+    pt.className = 'value red';  pt.textContent = '不在位';
+    if (!j.present && !j.helmet) {
+      ph.textContent = '红外未检测到物体，且未读到头盔标签';
+    } else if (!j.present) {
+      ph.textContent = '红外未检测到物体（头盔可能已被取走）';
+    } else {
+      ph.textContent = '红外检测到物体，但未识别到头盔标签';
+    }
   }
 
   // 锁
@@ -217,10 +253,39 @@ function paint(j) {
     lh.textContent = '舵机处于开锁位置';
   }
 
+  // 总结条：与"在位"判定保持一致
+  const sm = document.getElementById('summary');
+  if (!j.ok) {
+    sm.className = 'summary';
+    sm.textContent = '等待串口连接…';
+  } else if (inPlace) {
+    sm.className = 'summary ok';
+    sm.textContent = '✓ 头盔在位（身份已识别 + 红外检测到）';
+  } else if (j.present && !j.helmet) {
+    sm.className = 'summary bad';
+    sm.textContent = '⚠ 有物体在位，但身份未确认';
+  } else if (!j.present && j.helmet) {
+    sm.className = 'summary bad';
+    sm.textContent = '⚠ 头盔不在位（身份仍有记录，可点「重新检测」清除）';
+  } else {
+    sm.className = 'summary bad';
+    sm.textContent = '✗ 头盔不在位';
+  }
+
   document.getElementById('raw').textContent = j.log ? ('RAW: ' + j.log) : '';
 
-  // 显示后台实时地址，换网络后自动更新
+  // 显示后台实时地址，换网络后自动更新（每个地址一个二维码，手机扫）
   const ips = j.ips || [];
+  const box = document.getElementById('qrbox');
+  if (ips.length && box.dataset.ips !== ips.join(',')) {
+    box.dataset.ips = ips.join(',');
+    box.innerHTML = ips.map(ip =>
+      '<div class="item">' +
+        '<img src="/qr.png?ip=' + encodeURIComponent(ip) + '" alt="' + ip + '">' +
+        '<div class="cap">' + ip + '</div>' +
+      '</div>'
+    ).join('');
+  }
   document.getElementById('addr').textContent = ips.length
     ? '手机访问: ' + ips.map(ip => 'http://' + ip + ':8765').join(' 或 ')
     : '';
@@ -231,7 +296,7 @@ async function refresh() {
     const r = await fetch('/api/status', { cache: 'no-store' });
     paint(await r.json());
   } catch (e) {
-    document.getElementById('connText').textContent = '后台未启动';
+    document.getElementById('connText').textContent = '连不上后台 —— 请在地址栏输入 http://127.0.0.1:8765';
     document.getElementById('dot').className = 'dot off';
   }
 }
